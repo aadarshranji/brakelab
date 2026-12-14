@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BrakeLab live</title>
+<link rel="icon" href="data:,">
+<style>
+  .viz-root {
+    color-scheme: dark;
+    --page:           #111111;
+    --surface-1:      #191919;
+    --border:         #2c2c2c;
+    --grid:           #2a2a2a;
+    --axis:           #555555;
+    --text-primary:   #efefef;
+    --text-secondary: #9c9c9c;
+    --series-1:       #338ced;   /* vehicle speed */
+    --series-2:       #e76624;   /* wheel speed */
+    --good:           #0aac23;
+    --warning:        #fbb315;
+    --critical:       #dc3c3d;
+    --band:           rgba(10, 172, 35, 0.12);
+    --lost-shade:     rgba(220, 60, 61, 0.16);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .viz-root { background: var(--page); color: var(--text-primary); min-height: 100vh; padding: 16px 20px 28px; }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  .sub { color: var(--text-secondary); font-size: 13px; }
+  .pill { margin-left: auto; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); font-size: 13px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+  .tile .k { color: var(--text-secondary); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .tile .v { font-size: 28px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .tile .v small { font-size: 14px; color: var(--text-secondary); font-weight: 400; }
+  .status { display: inline-flex; align-items: center; gap: 8px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px 6px; margin-bottom: 12px; position: relative; }
+  .card h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+  .legend { display: flex; gap: 16px; color: var(--text-secondary); font-size: 12px; margin-bottom: 4px; flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swbox { width: 12px; height: 10px; border-radius: 2px; display: inline-block; }
+  canvas { width: 100%; display: block; }
+  .tip { position: absolute; pointer-events: none; background: #222; border: 1px solid #3a3a3a; border-radius: 6px;
+         padding: 6px 9px; font-size: 12px; font-variant-numeric: tabular-nums; display: none; white-space: nowrap; z-index: 2; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-secondary); font-weight: 500; }
+  .empty { color: var(--text-secondary); padding: 8px; }
+  footer { color: var(--text-secondary); font-size: 12px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <header>
+    <h1>BrakeLab live</h1>
+    <span class="sub">ABS controller on QNX: telemetry from telemd, 50 samples/s</span>
+    <span class="pill" id="conn">connecting...</span>
+  </header>
+
+  <div class="tiles">
+    <div class="tile"><div class="k">Vehicle speed</div><div class="v" id="t-speed">--<small> km/h</small></div></div>
+    <div class="tile"><div class="k">ABS controller</div><div class="v status" id="t-abs"><span class="dot" style="background:var(--axis)"></span><span>--</span></div></div>
+    <div class="tile"><div class="k">Deadline misses (absd)</div><div class="v" id="t-miss">--</div></div>
+    <div class="tile"><div class="k">Stopping distance</div><div class="v" id="t-stop">--<small> m</small></div></div>
+    <div class="tile"><div class="k">Road surface</div><div class="v" id="t-surf">--</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Vehicle speed vs wheel speed (km/h), last 10 s</h2>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--series-1)"></i>Vehicle</span>
+      <span><i class="sw" style="background:var(--series-2)"></i>Wheel</span>
+      <span><i class="swbox" style="background:var(--lost-shade);border:1px solid var(--critical)"></i>ABS lost (fail-safe raw pedal)</span>
+    </div>
+    <canvas id="c-speed" height="230"></canvas>
+    <div class="tip" id="tip-speed"></div>
+  </div>
+
+  <div class="card">
+    <h2>Wheel slip ratio, last 10 s</h2>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--series-1)"></i>Slip (0 = rolling, 1 = locked)</span>
+      <span><i class="swbox" style="background:var(--band)"></i>ABS target band 0.10 to 0.20</span>
+      <span><i class="swbox" style="background:var(--lost-shade);border:1px solid var(--critical)"></i>ABS lost</span>
+    </div>
+    <canvas id="c-slip" height="170"></canvas>
+    <div class="tip" id="tip-slip"></div>
+  </div>
+
+  <div class="card">
+    <h2>Completed stops</h2>
+    <div id="runs"><div class="empty">No completed stops yet. Run <code>ctl run dry 100</code>.</div></div>
+  </div>
+  <footer>Timing numbers come from whatever machine telemd runs on. On QEMU they are "in a VM", not hard real-time measurements.</footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  const WINDOW_S = 10;
+  const css = getComputedStyle(document.querySelector(".viz-root"));
+  const C = name => css.getPropertyValue(name).trim();
+  const SURF = { 0: "dry", 1: "wet", 2: "ice" };
+  let samples = [];          // {rx, v, wheel_v, slip, failsafe, ...}
+  let lastSeq = 0;
+  let hover = { speed: null, slip: null };
+
+  function sizeCanvas(cv) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth, h = +cv.getAttribute("height");
+    if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = h + "px"; }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  // Draw one time-series chart. series: [{key, color, label, scale}]
+  function drawChart(id, series, yMax, yTicks, fmt, band, hx) {
+    const cv = document.getElementById(id);
+    const { ctx, w, h } = sizeCanvas(cv);
+    const L = 44, R = 64, T = 8, B = 22;
+    const pw = w - L - R, ph = h - T - B;
+    const now = samples.length ? samples[samples.length - 1].rx : Date.now() / 1000;
+    const t0 = now - WINDOW_S;
+    const X = t => L + (t - t0) / WINDOW_S * pw;
+    const Y = v => T + ph - Math.max(0, Math.min(v, yMax)) / yMax * ph;
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = "12px system-ui, sans-serif";
+
+    if (band) { ctx.fillStyle = C("--band"); ctx.fillRect(L, Y(band[1]), pw, Y(band[0]) - Y(band[1])); }
+
+    // fail-safe intervals
+    ctx.fillStyle = C("--lost-shade");
+    let start = null;
+    const vis = samples.filter(s => s.rx >= t0);
+    vis.forEach((s, i) => {
+      if (s.failsafe && start === null) start = s.rx;
+      const end = !s.failsafe || i === vis.length - 1;
+      if (start !== null && end) { ctx.fillRect(X(start), T, Math.max(2, X(s.rx) - X(start)), ph); start = null; }
+    });
+
+    // grid + y labels
+    ctx.strokeStyle = C("--grid"); ctx.lineWidth = 1; ctx.fillStyle = C("--text-secondary");
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    yTicks.forEach(v => {
+      ctx.beginPath(); ctx.moveTo(L, Y(v) + .5); ctx.lineTo(L + pw, Y(v) + .5); ctx.stroke();
+      ctx.fillText(fmt(v), L - 6, Y(v));
+    });
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (let s = 0; s <= WINDOW_S; s += 2) ctx.fillText(s === WINDOW_S ? "now" : "-" + (WINDOW_S - s) + " s", X(t0 + s), T + ph + 5);
+    ctx.strokeStyle = C("--axis"); ctx.beginPath(); ctx.moveTo(L, T + ph + .5); ctx.lineTo(L + pw, T + ph + .5); ctx.stroke();
+
+    // lines (2px), direct label at the right end
+    series.forEach(sr => {
+      ctx.strokeStyle = sr.color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath();
+      let first = true, gap = 0;
+      vis.forEach(s => {
+        const x = X(s.rx), y = Y(s[sr.key] * sr.scale);
+        if (first || s.rx - gap > 0.5) { ctx.moveTo(x, y); first = false; } else ctx.lineTo(x, y);
+        gap = s.rx;
+      });
+      ctx.stroke();
+    });
+    if (vis.length) {
+      const last = vis[vis.length - 1];
+      const labels = series.map(sr => ({ sr, y: Y(last[sr.key] * sr.scale) })).sort((a, b) => a.y - b.y);
+      for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 14) labels[i].y = labels[i - 1].y + 14;
+      const over = labels.length ? labels[labels.length - 1].y - (T + ph - 7) : 0;   // keep inside the plot
+      if (over > 0) labels.forEach(l => { l.y -= over; });
+      ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.fillStyle = C("--text-primary");
+      labels.forEach(l => { if (l.sr.label) ctx.fillText(l.sr.label, L + pw + 6, l.y); });
+    }
+
+    // hover crosshair + tooltip
+    const tip = document.getElementById("tip-" + id.slice(2));
+    if (hx !== null && hx >= L && hx <= L + pw && vis.length) {
+      const t = t0 + (hx - L) / pw * WINDOW_S;
+      let best = vis[0];
+      vis.forEach(s => { if (Math.abs(s.rx - t) < Math.abs(best.rx - t)) best = s; });
+      const x = X(best.rx);
+      ctx.strokeStyle = C("--text-secondary"); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + .5, T); ctx.lineTo(x + .5, T + ph); ctx.stroke();
+      series.forEach(sr => {
+        const y = Y(best[sr.key] * sr.scale);
+        ctx.fillStyle = C("--surface-1"); ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.fill();
+        ctx.fillStyle = sr.color; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
+      });
+      tip.innerHTML = series.map(sr => `<i class="sw" style="background:${sr.color}"></i> ${sr.name}: <b>${fmt(best[sr.key] * sr.scale)}</b>`).join("<br>")
+        + `<br>ABS: ${best.failsafe ? "LOST (fail-safe)" : "on"} &middot; ${(best.rx - now).toFixed(1)} s`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(x + 14, w - 170) + "px";
+      tip.style.top = (cv.offsetTop + 10) + "px";
+    } else tip.style.display = "none";
+  }
+
+  function render() {
+    drawChart("c-speed", [
+      { key: "v", scale: 3.6, color: C("--series-1"), label: "Vehicle", name: "Vehicle" },
+      { key: "wheel_v", scale: 3.6, color: C("--series-2"), label: "Wheel", name: "Wheel" },
+    ], 120, [0, 20, 40, 60, 80, 100, 120], v => v.toFixed(0), null, hover.speed);
+    drawChart("c-slip", [
+      { key: "slip", scale: 1, color: C("--series-1"), label: "Slip", name: "Slip" },
+    ], 1, [0, 0.25, 0.5, 0.75, 1], v => v.toFixed(2), [0.10, 0.20], hover.slip);
+  }
+
+  function setTiles(st) {
+    const conn = document.getElementById("conn");
+    if (st.receiving) { conn.textContent = "receiving from telemd"; conn.style.borderColor = C("--good"); }
+    else if (st.clients > 0) { conn.textContent = "telemd connected, no data"; conn.style.borderColor = C("--warning"); }
+    else { conn.textContent = "waiting for telemd"; conn.style.borderColor = C("--border"); }
+    const s = st.last;
+    if (!s) return;
+    document.getElementById("t-speed").innerHTML = (s.v * 3.6).toFixed(1) + "<small> km/h</small>";
+    const abs = document.getElementById("t-abs");
+    if (!s.braking) abs.innerHTML = `<span class="dot" style="background:${C("--axis")}"></span><span style="font-size:20px">idle</span>`;
+    else if (s.failsafe) abs.innerHTML = `<span class="dot" style="background:${C("--critical")}"></span><span style="font-size:20px">&#9888; LOST, raw pedal</span>`;
+    else abs.innerHTML = `<span class="dot" style="background:${C("--good")}"></span><span style="font-size:20px">&#10003; ON</span>`;
+    const m = document.getElementById("t-miss");
+    m.innerHTML = (s.misses ?? 0) + (s.misses > 0 ? ` <small>&#9888; late ticks</small>` : ` <small>&#10003;</small>`);
+    document.getElementById("t-stop").innerHTML = (s.stop_dist >= 0 ? s.stop_dist.toFixed(1) : (s.braking ? "braking" : "--")) + "<small> m</small>";
+    document.getElementById("t-surf").textContent = SURF[s.surface] || "?";
+  }
+
+  function setRuns(runs) {
+    const el = document.getElementById("runs");
+    if (!runs.length) return;
+    el.innerHTML = "<table><thead><tr><th>#</th><th>Time</th><th>Surface</th><th>From</th><th>Stopping distance</th><th>Stop time</th><th>ABS</th><th>New deadline misses</th></tr></thead><tbody>"
+      + runs.slice().reverse().map(r => `<tr><td>${r.n}</td><td>${r.wall_time}</td><td>${r.surface}</td><td>${r.start_kmh} km/h</td><td><b>${r.stop_dist} m</b></td><td>${r.time_s} s</td>`
+        + `<td>${r.abs === "ON" ? "&#10003; ON" : "&#9888; " + r.abs}</td><td>${r.new_misses}</td></tr>`).join("") + "</tbody></table>";
+  }
+
+  async function poll() {
+    try {
+      const d = await (await fetch("/api/samples?since=" + lastSeq)).json();
+      if (d.seq < lastSeq) samples = [];            // server restarted
+      lastSeq = d.seq;
+      samples = samples.concat(d.samples);
+      const cut = (samples.length ? samples[samples.length - 1].rx : 0) - WINDOW_S - 1;
+      samples = samples.filter(s => s.rx >= cut);
+      setTiles(await (await fetch("/api/status")).json());
+      setRuns((await (await fetch("/api/runs")).json()).runs);
+    } catch (e) {
+      document.getElementById("conn").textContent = "dashboard server not reachable";
+    }
+    render();
+  }
+
+  ["speed", "slip"].forEach(k => {
+    const cv = document.getElementById("c-" + k);
+    cv.addEventListener("mousemove", e => { hover[k] = e.offsetX; render(); });
+    cv.addEventListener("mouseleave", () => { hover[k] = null; render(); });
+  });
+  window.addEventListener("resize", render);
+  setInterval(poll, 200);
+  poll();
+})();
+</script>
+</body>
+</html>

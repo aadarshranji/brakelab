@@ -1,0 +1,140 @@
+Warning: Permanently added '192.168.56.102' (ED25519) to the list of known hosts.
+BrakeLab QNX smoke test   Mon Dec  7 17:43:17 UTC 2026
+
+----- STEP 1: Which system is this? -----
+$ uname -a
+QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
+EXPECTED: a line starting with 'QNX' and a release like 8.0.0
+PASS: running on QNX
+$ id
+uid=0(root) gid=0(root) groups=0(root)
+EXPECTED: uid=0(root) (use sudo, needed for /dev/brakelab/plant and priority 70)
+PASS: root
+$ pidin info | head -4
+CPU:X86_64 Release:8.0.0  FreeMem:849MB/1023MB BootTime:Dec 07 17:34:24 UTC 2026
+Processes: 29, Threads: 119
+Processor1: 10749490 AMD I86 F25M68S1 3293MHz FPU 
+Processor2: 10749490 AMD I86 F25M68S1 3293MHz FPU 
+$ pidin | grep -i slogger2 | head -2
+   16387   1 proc/boot/slogger2            10r RECEIVE        1                           
+EXPECTED: a slogger2 line (the slog2 log service must run)
+
+----- STEP 2: Binaries built? -----
+$ ls -l build/qnx/
+total 338
+-rwxrw-rw-  1 root root 24712 2026-12-07 17:26 absd
+-rwxrw-rw-  1 root root 18712 2026-12-07 17:26 brakesim
+-rwxrw-rw-  1 root root 24872 2026-12-07 17:26 ctl
+-rwxrw-rw-  1 root root 24832 2026-12-07 17:26 hogd
+-rwxrw-rw-  1 root root 25448 2026-12-07 17:26 plantd
+-rwxrw-rw-  1 root root 25112 2026-12-07 17:26 supervisord
+-rwxrw-rw-  1 root root 29424 2026-12-07 17:26 telemd
+EXPECTED: plantd absd telemd ctl supervisord hogd brakesim
+PASS: binaries present
+
+----- STEP 3: Offline physics check (single process, no IPC) -----
+$ build/qnx/brakesim 100 /tmp
+BrakeLab offline comparison, panic stop from 100 km/h
+
+road   | no ABS (wheel locks)   | with ABS               | ABS saves
+-------+------------------------+------------------------+----------
+dry    |    55.3 m in  3.98 s   |    46.2 m in  3.25 s   |   9.1 m (16%)
+wet    |    97.4 m in  7.01 s   |    78.0 m in  5.73 s   |  19.3 m (20%)
+ice    |   316.6 m in 22.77 s   |   250.0 m in 18.61 s   |  66.7 m (21%)
+
+CSV traces written to /tmp/run_*.csv (plot with host/plot_run.py)
+EXPECTED: a table where 'with ABS' is shorter than 'no ABS' on dry, wet and ice (dry about 46 vs 55 m)
+PASS: brakesim ran
+
+----- STEP 4: Start plantd: the plant as a resource manager at /dev/brakelab/plant -----
+$ build/qnx/plantd -p 60 &
+$ ls -l /dev/brakelab/
+total 0
+crw-rw-rw-  1 root root 0,   1 2026-12-07 17:43 plant
+EXPECTED: a 'plant' entry (crw-rw-rw- ... plant)
+$ cat /dev/brakelab/plant
+t=0.618 v=0.00 wheel_v=0.00 slip=0.000 x=0.00 pedal=0 brake=0 surface=dry failsafe=0 stopped=1 stop_dist=-1.00
+EXPECTED: t=... v=0.00 wheel_v=0.00 slip=0.000 ... surface=dry failsafe=0 stopped=1 stop_dist=-1.00
+PASS: cat /dev/brakelab/plant works
+
+----- STEP 5: Start absd (200 Hz ABS loop driven by timer pulses) and look at process states -----
+$ build/qnx/absd -p 50 &
+$ pidin | awk 'NR==1 || /plantd|absd/'
+     pid tid name                         prio STATE          Blocked                     
+ 4821019   1 build/qnx/plantd              60f RECEIVE        1                           
+ 4890652   1 build/qnx/absd                50f RECEIVE        1                           
+EXPECTED: plantd prio 60f, absd prio 50f; states RECEIVE (waiting for a message/pulse) or REPLY (absd waiting on plantd)
+PASS: absd running
+
+----- STEP 6: Panic stop on dry from 100 km/h WITH ABS -----
+$ build/qnx/ctl run dry 100
+RESULT surface=dry speed=100 stop_distance=46.2 m time=3.24 s abs=ON failsafe_samples=0/290 ctrl_misses=8
+EXPECTED: RESULT surface=dry ... stop_distance about 46 m ... abs=ON
+PASS: ABS active, 46.2 m
+
+----- STEP 7: slog2: the processes log to the QNX system logger -----
+$ slog2info -b absd | tail -3
+Dec 07 17:43:21.466                   absd.4890652                 main      0  loop avg 5.00 ms max 8.65 ms deadline misses 4
+Dec 07 17:43:22.465                   absd.4890652                 main      0  loop avg 5.00 ms max 8.65 ms deadline misses 7
+Dec 07 17:43:23.465                   absd.4890652                 main      0  loop avg 5.00 ms max 8.65 ms deadline misses 8
+EXPECTED: lines with 'absd up: prio 50, period 5000 us' and 'loop avg 5.0x ms ...'
+PASS: slog2 works
+
+----- STEP 8: kill -9 absd, same stop: plant must fall back to raw pedal (wheels lock) -----
+$ kill -9 4890652
+$ build/qnx/ctl run dry 100
+RESULT surface=dry speed=100 stop_distance=55.3 m time=3.98 s abs=OFF/LOST (fail-safe raw pedal) failsafe_samples=354/354 ctrl_misses=8
+EXPECTED: abs=OFF/LOST (fail-safe raw pedal) and a LONGER stop (about 55 m)
+PASS: ABS 46.2 m < no ABS 55.3 m
+
+----- STEP 9: Supervisor: start everything, kill -9 absd, expect a restart -----
+$ build/qnx/supervisord build/qnx &
+$ ls /dev/name/local/brakelab/
+supervisor
+EXPECTED: supervisor  (the name_attach() name the heartbeat pulses go to)
+$ kill -9 5206046
+absd pid before: 5206046   after: 5263390
+Dec 07 17:43:29.290            supervisord.5197851                 main      0  started telemd (pid 5206047)
+Dec 07 17:43:31.092            supervisord.5197851                 main      0  absd (pid 5206046) died (signal 9), restarting
+Dec 07 17:43:31.093            supervisord.5197851                 main      0  started absd (pid 5263390)
+EXPECTED: 'absd (pid 5206046) died (signal 9), restarting' and a new pid
+PASS: supervisor restarted absd
+
+----- STEP 10: Telemetry CSV -----
+RESULT surface=wet speed=80 stop_distance=50.6 m time=4.63 s abs=ON failsafe_samples=0/414 ctrl_misses=4
+$ wc -l /tmp/brakelab.csv; head -3 /tmp/brakelab.csv
+233 /tmp/brakelab.csv
+t,v,wheel_v,slip,brake_torque,pedal_torque,x,failsafe,surface
+0.221,22.134,16.784,0.2417,2530.7,3000.0,4.910,0,1
+0.242,22.032,5.486,0.7510,2616.0,3000.0,5.374,0,1
+EXPECTED: more than 50 lines starting with t,v,wheel_v,slip,...
+PASS: CSV written
+
+----- STEP 11: Evidence snapshot: pidin and slog2info -----
+$ pidin | awk 'NR==1 || /plantd|absd|telemd|supervisord/'
+     pid tid name                         prio STATE          Blocked                     
+ 5197851   1 build/qnx/supervisord         50f RECEIVE        1                           
+ 5206045   1 build/qnx/plantd              50f RECEIVE        1                           
+ 5206047   1 build/qnx/telemd              20f RECEIVE        1                           
+ 5263390   1 build/qnx/absd                50f RECEIVE        1                           
+$ slog2info | grep -E 'plantd|absd|supervisord|telemd' | tail -15
+Dec 07 17:43:28.988                 plantd.5206045                 main*     0  plantd up: /dev/brakelab/plant, prio 60, physics 1 kHz
+Dec 07 17:43:29.289            supervisord.5197851                 main      0  started absd (pid 5206046)
+Dec 07 17:43:29.290            supervisord.5197851                 main      0  started telemd (pid 5206047)
+Dec 07 17:43:29.291                   absd.5206046                 main*     0  absd up: prio 50, period 5000 us, pid 5206046
+Dec 07 17:43:29.292                 telemd.5206047                 main*     0  telemd up: csv /tmp/brakelab.csv
+Dec 07 17:43:30.307                   absd.5206046                 main      0  loop avg 5.08 ms max 11.99 ms deadline misses 3
+Dec 07 17:43:31.092            supervisord.5197851                 main      0  absd (pid 5206046) died (signal 9), restarting
+Dec 07 17:43:31.093            supervisord.5197851                 main      0  started absd (pid 5263390)
+Dec 07 17:43:31.095                   absd.5263390                 main*     0  absd up: prio 50, period 5000 us, pid 5263390
+Dec 07 17:43:32.096                   absd.5263390                 main      0  loop avg 4.99 ms max 7.76 ms deadline misses 2
+Dec 07 17:43:33.096                   absd.5263390                 main      0  loop avg 4.99 ms max 7.82 ms deadline misses 3
+Dec 07 17:43:34.096                   absd.5263390                 main      0  loop avg 5.00 ms max 7.82 ms deadline misses 3
+Dec 07 17:43:35.096                   absd.5263390                 main      0  loop avg 5.00 ms max 7.82 ms deadline misses 3
+Dec 07 17:43:36.098                   absd.5263390                 main      0  loop avg 5.00 ms max 7.82 ms deadline misses 3
+Dec 07 17:43:37.096                   absd.5263390                 main      0  loop avg 5.00 ms max 7.82 ms deadline misses 4
+
+===== SUMMARY: 11 passed, 0 failed =====
+ALL GOOD. Next: sudo sh scripts/run_demo.sh all
+
+Saved to docs/qnx_session.log. Copy it to your host and commit it (see docs/RUN_ON_QNX.md).
